@@ -53,13 +53,12 @@ screenshots/            README 运行截图（实机）
   与 Tauri 已使用的 windows 0.62 统一，避免同时引入 0.59/0.62 两套绑定。该 crate 不提供网络能力。
 - 内存/GUI 依赖：WebView2 运行时（Win10/11 自带）
 - **磁盘约束**：C 盘长期紧张（≤2GB 空闲时 `cargo check` 会因 `os error 112 磁盘空间不足` 失败）。
-  若 Z 盘已挂载，优先把构建缓存移出 C 盘：
-  ```bash
-  export CARGO_TARGET_DIR=/z/cargo-target/serachdock
-  ```
-  当前远程执行环境未挂载 `/z`，`F:` 也不是可靠独立卷（`Get-Volume` 查无对应卷）；
-  可临时沿用 `src-tauri/target`，但须先确认剩余空间并监控构建增量。
-  空间不足时再清理 `src-tauri/target`。**文档-only 提交可不做本地编译，以 CI 为准**（见 §4 step 5）。
+  **C 盘外没有可靠的构建位置**，不要把 `CARGO_TARGET_DIR` 指向其它盘：
+  - 网络映射盘（实测 `Z:`，当时余量约 187GB，并非空间不足）：`cargo check` 直接报 `os error 87 参数错误`；
+  - `F:`：`scdfs` 只读挂载（`os error 2`），且 `Get-Volume` 查无对应卷。
+
+  需要本地编译时先在 C 盘腾出 ≥3GB（清理 `src-tauri/target`、`dist/`、`%TEMP%`），再沿用 `src-tauri/target`。
+  **文档-only 提交可不做本地编译，以 CI 为准**（见 §4 step 5）。
 
 ## 4. 迭代闭环（每次改动完整走一遍，不得跳步）
 
@@ -148,7 +147,7 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | 现象 | 原因 | 对策 |
 |---|---|---|
 | `git push` 挂起无输出，进程表见多个 `git.exe` + `git-credential-manager` 大内存 | GCM 凭据缓存失效，等终端交互 | 杀 GCM/git 进程；改用 PAT 内嵌 URL 推送（§4） |
-| `cargo check` 报 `No space left on device` / `os error 112` / ld 失败（常连带 gcc 报错） | C 盘满 | `export CARGO_TARGET_DIR=/z/cargo-target/serachdock` 移出 C 盘；或清 `src-tauri/target`、`dist/`、`%TEMP%`；保留 ≥3GB |
+| `cargo check` 报 `No space left on device` / `os error 112` / ld 失败（常连带 gcc 报错） | C 盘满 | 清 `src-tauri/target`、`dist/`、`%TEMP%`，保留 ≥3GB；C 盘外没有可靠构建位置（网络盘/F 盘见下），不要外移 |
 | `cargo check \| tail -1 && git push` 在编译失败时仍推送 | 管道吞退出码 | 编译结论看 tail 输出本身，不链式 `&&` |
 | bash 内联 `node -e` 中含反引号模板串，被当命令执行删内容 | shell 命令替换 | 含反引号/复杂字符串一律写脚本文件（Write 工具）再执行 |
 | Git Bash 跑 `reg add ... /v ...` 报无效语法 | MSYS 路径转换吃掉 `/v` | `MSYS_NO_PATHCONV=1` 前缀（Rust Command 不受影响） |
@@ -171,6 +170,15 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | `CloseClipboard` 后 `GetClipboardSequenceNumber` 递增 | Windows 可能在关窗时延迟提交 `CF_LOCALE` 等格式；关窗前读到的序列号会立即过期 | 快照和 Ctrl+C 结果都在关窗后复核稳定序列号，再用于并发检测/恢复；不要直接返回 guard 内的旧序列号 |
 | `/api/health` 已通但 schema 重建期间查询全为 0 | 健康探针只证明 HTTP 就绪，不证明首个索引 commit 已可见 | 重建场景先轮询 `/api/stats` 的 `stats.total_docs > 0` 再跑回归；截图前用第二次实例触发单实例 `reveal` |
 | `df` 显示 F 盘有空间，但 `mkdir` / Cargo 写 `F:/cargo-target` 报 `os error 2` | 当前 F 盘是 `scdfs` 只读挂载，不是可写构建盘 | 先用实际建目录验证可写性；不可写时复用现有 C 盘 target 做增量 `precheck`，需要重链接单测时先清理 C 盘空间 |
+| `CARGO_TARGET_DIR` 指向网络映射盘 `Z:` 后 `cargo check` 报 `os error 87`（参数错误），尽管余量充足 | 网络映射盘不满足 cargo 构建目录的文件系统要求 | 不要把构建缓存放到网络映射盘；换任何 C 盘外位置前，先在该卷上实际跑一次构建验证 |
+| 实机审计等待界面「重新扫描」的 `同步完成` 日志直到超时 | `rescan` IPC 命令不写任何日志：`同步完成` 只由启动、托盘菜单和 watcher 路径输出，零根路径只有引擎的 `启用知识根为空` | 零根 rescan 以 `启用知识根为空` 计数增加为完成信号，并断言 `重新扫描开始` 计数不变；非零根显式 rescan 在补日志前只能做状态断言，证据等级如实标注 |
+| 设置页任何「保存设置」都报「快捷键注册失败」，包括移除最后一个知识根、切换钉住 | 默认快捷键被其它进程占用：启动回退已接受无键状态，`save_config` 却在每次保存时无条件重注册并以失败拒绝保存 | 占用期间先在设置里把快捷键换成空闲组合再保存；根治见 v0.8.45 |
+| 新启动的托盘/启动器类应用抢占 `Alt+Space`，本应用启动提示「快捷键注册失败」并关闭划词 | 同一全局热键一台机器只能有一个持有者 | `RegisterHotKey` 探针（注册成功立即注销）确认占用；在设置中换绑，不假设默认键可用 |
+| 纯 UI 实机审计（空配置起步、只靠点击）在非空闲桌面随机失败：窗口几秒后消失、按钮点击无副作用、文件夹对话框确认后按取消返回 | 窗口失焦即自动隐藏；前台被其它窗口抢占，且有挂钩输入/UIA 事件的进程 | 先经设置 UI 打开钉住再操作；对话框按应用 PID 定位并以窗口销毁为判据（`BM_CLICK` 在对话框非激活时可能被忽略，补发 `WM_COMMAND(IDOK)`）；核心生命周期行为改用「磁盘配置 + HTTP API + 日志」的配置驱动审计 |
+| 跨进程读对话框 Edit 文本，`GetWindowText` 恒为空串 | 它对其它进程的无标题控件不发送 `WM_GETTEXT` | 用 `SendMessage(WM_GETTEXT)` 或 UIA 读取 |
+| 审计脚本函数 A 内 dot-source 的辅助函数，兄弟函数 B 调用报「找不到命令」 | dot-source 只把定义注入当前函数作用域 | 每个入口函数各自 dot-source，或统一在脚本顶层注入 |
+| 审计进度行「消失」 | 函数内的 `Write-Output` 被 `$null = fn` 吞掉 | 进度用 `Write-Host`，或不让入口函数产生管道输出 |
+| 脚本先用 `Add-Type` 定义的类型、后调用加载函数，报「找不到类型」 | 类型字面量在首次执行到时必须已存在 | 入口处先调用加载函数，再使用该类型 |
 | WebDAV href 字符串前缀匹配预期 origin，但 `%2F@evil` 改变实际主机 | 先解码再切片检查会把编码分隔符当成路径边界 | URL 解码前要求 origin 后的原始余串为空或以 `/` 开头；主机名比较与 path 边界检查分开 |
 | Git `with_extension("rebranch-tmp")` 与来源名 `x.rebranch-tmp` 碰撞 | 临时目录位于用户来源命名空间，可能先删已有源或删自身 | 使用合法来源名不可能包含的唯一临时名；rename 失败时保留唯一新克隆并在错误中报告路径 |
 | WebDAV 旧元数据 `A.md`、新远端 `a.md` 被安排为下载和删除 | Windows 大小写不敏感，两个词法路径实际是同一文件 | 枚举和 diff 拒绝远端别名；旧元数据按大小写别名匹配，远端仍存在时跳过删除 |
@@ -194,3 +202,4 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | 2026-11-25 | v0.8.42 | 接入可选划词自动搜索：独立快捷键、UIA 只读优先、受控 Ctrl+C 纯文本回退、字面量检索、不写历史、启动事件队列、连续触发合并、`request_id` 与竞态防护、工作区窗口约束；恢复增加稳定序列号复核、owner 校验和双副本重放；Windows 绑定统一为 0.62，补充前端 mock 回归 |
 | 2026-11-27 | v0.8.43 | 新增统一路径安全模块；修复 WebDAV 集合边界、反斜杠/盘符逃逸与删除路径；配置加载/保存/Profile/导入统一校验同步源名；补充 `path_security` 定向测试与 Windows CI 门禁 |
 | 2026-11-27 | v0.8.44 | 定义有效知识根为空即空索引；统一启动/配置/增删根/远程源移除/rescan 的索引与 watcher 收敛；新增 `zero_root` 索引持久化、非空根边界与监听停止/重建测试，并加入两个 Windows 工作流构建前门禁 |
+| 2026-12-27 | v0.8.44 补充 | 更正本地构建缓存指引（网络盘 `os error 87`、F 盘只读，C 盘外无可靠构建位置）；记录 `rescan` 无日志判据、热键冲突拒绝保存、非空闲桌面的纯 UI 审计等坑；补充 Iteration #5 实机审计复核（12 项 PASS，尾部 8 项实机未验证） |
