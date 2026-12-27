@@ -175,8 +175,8 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | `/api/health` 已通但 schema 重建期间查询全为 0 | 健康探针只证明 HTTP 就绪，不证明首个索引 commit 已可见 | 重建场景先轮询 `/api/stats` 的 `stats.total_docs > 0` 再跑回归；截图前用第二次实例触发单实例 `reveal` |
 | `df` 显示 F 盘有空间，但 `mkdir` / Cargo 写 `F:/cargo-target` 报 `os error 2` | 当前 F 盘是 `scdfs` 只读挂载，不是可写构建盘 | 先用实际建目录验证可写性；不可写时复用现有 C 盘 target 做增量 `precheck`，需要重链接单测时先清理 C 盘空间 |
 | `CARGO_TARGET_DIR` 指向网络映射盘 `Z:` 后 `cargo check` 报 `os error 87`（参数错误），尽管余量充足 | 网络映射盘不满足 cargo 构建目录的文件系统要求 | 不要把构建缓存放到网络映射盘；换任何 C 盘外位置前，先在该卷上实际跑一次构建验证 |
-| 实机审计等待界面「重新扫描」的 `同步完成` 日志直到超时 | v0.8.44 及更早的 `rescan` IPC 命令不写任何日志：`同步完成` 只由启动、托盘菜单和 watcher 路径输出，零根路径只有引擎的 `启用知识根为空` | v0.8.45 起 `rescan` 记录 `手动重新扫描（N 根）` 与 `同步完成`，可据此判定；审计旧版本时零根 rescan 只能用 `启用知识根为空` 计数增加且 `重新扫描开始` 计数不变来判定 |
-| 设置页任何「保存设置」都报「快捷键注册失败」，包括移除最后一个知识根、切换钉住 | 默认快捷键被其它进程占用：启动回退已接受无键状态，`save_config` 却在每次保存时无条件重注册并以失败拒绝保存 | v0.8.45 起快捷键配置未变化时容忍注册失败并提示，保存不再被拒；要恢复热键仍在设置里换绑，或关闭占用程序后重启 |
+| 实机审计等待界面「重新扫描」的 `同步完成` 日志直到超时 | v0.8.44 及更早的 `rescan` IPC 命令不写任何日志：`同步完成` 只由启动、托盘菜单和 watcher 路径输出，零根路径只有引擎的 `启用知识根为空` | v0.8.46 起 `rescan` 记录 `手动重新扫描（N 根）` 与 `同步完成`，可据此判定；审计旧版本时零根 rescan 只能用 `启用知识根为空` 计数增加且 `重新扫描开始` 计数不变来判定 |
+| 设置页任何「保存设置」都报「快捷键注册失败」，包括移除最后一个知识根、切换钉住 | 默认快捷键被其它进程占用：启动回退已接受无键状态，`save_config` 却在每次保存时无条件重注册并以失败拒绝保存 | v0.8.46 起快捷键配置未变化时容忍注册失败并提示，保存不再被拒；要恢复热键仍在设置里换绑，或关闭占用程序后重启 |
 | 新启动的托盘/启动器类应用抢占 `Alt+Space`，本应用启动提示「快捷键注册失败」并关闭划词 | 同一全局热键一台机器只能有一个持有者 | `RegisterHotKey` 探针（注册成功立即注销）确认占用；在设置中换绑，不假设默认键可用 |
 | 纯 UI 实机审计（空配置起步、只靠点击）在非空闲桌面随机失败：窗口几秒后消失、按钮点击无副作用、文件夹对话框确认后按取消返回 | 窗口失焦即自动隐藏；前台被其它窗口抢占，且有挂钩输入/UIA 事件的进程 | 先经设置 UI 打开钉住再操作；对话框按应用 PID 定位并以窗口销毁为判据（`BM_CLICK` 在对话框非激活时可能被忽略，补发 `WM_COMMAND(IDOK)`）；核心生命周期行为改用「磁盘配置 + HTTP API + 日志」的配置驱动审计 |
 | 跨进程读对话框 Edit 文本，`GetWindowText` 恒为空串 | 它对其它进程的无标题控件不发送 `WM_GETTEXT` | 用 `SendMessage(WM_GETTEXT)` 或 UIA 读取 |
@@ -184,6 +184,7 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | 审计进度行「消失」 | 函数内的 `Write-Output` 被 `$null = fn` 吞掉 | 进度用 `Write-Host`，或不让入口函数产生管道输出 |
 | 脚本先用 `Add-Type` 定义的类型、后调用加载函数，报「找不到类型」 | 类型字面量在首次执行到时必须已存在 | 入口处先调用加载函数，再使用该类型 |
 | `git commit` 报 “Author identity unknown” | 全局 `.gitconfig` 被其它工具改写，丢了 `user.name` / `user.email` | 不改全局配置：`git -c user.name=Snow0xcc -c user.email=Snow0xcc@users.noreply.github.com commit …`，与仓库历史作者保持一致 |
+| 结构体字段写 `Mutex<Option<CheckMenuItem>>`，CI 报 `error[E0107]: missing generics for struct CheckMenuItem` | `tauri::menu` 的 `default_runtime` 只作用于内部包装类型；`CheckMenuItem::with_id(...)` 能省略泛型靠的是参数推断，字段位置没有推断来源 | 字段、返回类型显式写 `CheckMenuItem<tauri::Wry>`（`MenuItem` / `Menu` 同理）；本地无法编译时尤其要复核这类只在类型检查阶段暴露的问题 |
 | WebDAV href 字符串前缀匹配预期 origin，但 `%2F@evil` 改变实际主机 | 先解码再切片检查会把编码分隔符当成路径边界 | URL 解码前要求 origin 后的原始余串为空或以 `/` 开头；主机名比较与 path 边界检查分开 |
 | Git `with_extension("rebranch-tmp")` 与来源名 `x.rebranch-tmp` 碰撞 | 临时目录位于用户来源命名空间，可能先删已有源或删自身 | 使用合法来源名不可能包含的唯一临时名；rename 失败时保留唯一新克隆并在错误中报告路径 |
 | WebDAV 旧元数据 `A.md`、新远端 `a.md` 被安排为下载和删除 | Windows 大小写不敏感，两个词法路径实际是同一文件 | 枚举和 diff 拒绝远端别名；旧元数据按大小写别名匹配，远端仍存在时跳过删除 |
@@ -209,3 +210,4 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | 2026-11-27 | v0.8.44 | 定义有效知识根为空即空索引；统一启动/配置/增删根/远程源移除/rescan 的索引与 watcher 收敛；新增 `zero_root` 索引持久化、非空根边界与监听停止/重建测试，并加入两个 Windows 工作流构建前门禁 |
 | 2026-12-27 | v0.8.44 补充 | 更正本地构建缓存指引（网络盘 `os error 87`、F 盘只读，C 盘外无可靠构建位置）；记录 `rescan` 无日志判据、热键冲突拒绝保存、非空闲桌面的纯 UI 审计等坑；补充 Iteration #5 实机审计复核（12 项 PASS，尾部 8 项实机未验证） |
 | 2026-12-27 | v0.8.45 | 快捷键被占用时保存设置/加载配置档/导入配置不再被拒（`rebind_shortcuts` + `shortcuts_changed`，新增 `hotkey_conflict` CI 门禁）；托盘「钉住模式」勾选态双向同步（`store_runtime_cfg` 收口全部整体替换）、开机自启按 `reg` 退出码判定并回退勾选、新增「打开日志目录」；`rescan` 命令补开始/完成日志 |
+| 2026-12-27 | v0.8.46 | 修复 v0.8.45 的编译错误：`AppState.tray_pin` 显式 `CheckMenuItem<tauri::Wry>`（`error[E0107]`）；v0.8.45 未产出任何产物，功能变更见上一行 |

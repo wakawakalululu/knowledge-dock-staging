@@ -121,3 +121,10 @@
 - **本地门禁**: `VERSION_OK 0.8.45 (6 locations)`、`node --check ui/app.js`、三种划词前端回归通过；`rustfmt --check` 解析 `lib.rs` 无语法错误，括号平衡脚本通过。**本地 `cargo check` / `cargo test` 未执行**：C 盘仅余约 360MB，且无 C 盘外可靠构建位置，本轮以 CI 为唯一编译与单测门禁。
 - **文档**: README 同步托盘菜单、快捷键冲突行为与日志入口；BASELINE §6 增热键冲突回归、§7 增同步日志约定、§8 增两条架构约束、§9 更新并追加、§11 登记。
 - **下一步行动**: 推 staging，等 exact-SHA CI（含新增 `hotkey_conflict` 步骤）绿灯；下载产物后执行不依赖 GUI 焦点的配置驱动零根生命周期审计，再做托盘真实右键审计。
+- **CI 结果（v0.8.45，`57b4a50`）**: `build-loop#10`（[run 52119635216](https://github.com/wakawakalululu/knowledge-dock-staging/actions/runs/52119635216)）在 `Run path security tests` 编译失败：`error[E0107]: missing generics for struct CheckMenuItem`（`lib.rs` 的 `AppState.tray_pin` 字段）。`tauri::menu` 的默认运行时泛型只作用于内部包装类型，字段位置没有推断来源。v0.8.45 未产出任何产物。
+
+### Iteration #6 修复 - 2026-12-27T14:10:00Z
+
+- **改动要点（v0.8.46）**: `AppState.tray_pin` 显式 `CheckMenuItem<tauri::Wry>`；其余内容与 v0.8.45 相同。
+- **本地门禁**: `VERSION_OK 0.8.46 (6 locations)`、`node --check ui/app.js`、`rustfmt --check` 解析无语法错误；`cargo check` 仍因磁盘空间未执行，以 CI 为唯一编译门禁。
+- **下一步行动**: 推 staging，等 exact-SHA CI 绿灯后下载产物，执行配置驱动零根审计与托盘真实右键审计。

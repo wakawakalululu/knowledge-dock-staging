@@ -65,8 +65,9 @@ struct AppState {
     pending_selection: Mutex<VecDeque<SelectionOutcome>>,
     /// 注册失败等启动警告，待前端就绪后展示
     startup_warning: Mutex<Option<String>>,
-    /// 托盘「钉住模式」勾选项：配置在别处改变钉住时回写勾选态（None = 托盘尚未创建）
-    tray_pin: Mutex<Option<CheckMenuItem>>,
+    /// 托盘「钉住模式」勾选项：配置在别处改变钉住时回写勾选态（None = 托盘尚未创建）。
+    /// `tauri::menu` 的默认运行时泛型只作用于内部包装类型，字段上必须显式写 `<Wry>`。
+    tray_pin: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
 enum SelectionOutcome {
