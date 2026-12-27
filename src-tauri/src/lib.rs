@@ -65,6 +65,8 @@ struct AppState {
     pending_selection: Mutex<VecDeque<SelectionOutcome>>,
     /// 注册失败等启动警告，待前端就绪后展示
     startup_warning: Mutex<Option<String>>,
+    /// 托盘「钉住模式」勾选项：配置在别处改变钉住时回写勾选态（None = 托盘尚未创建）
+    tray_pin: Mutex<Option<CheckMenuItem>>,
 }
 
 enum SelectionOutcome {
@@ -124,18 +126,25 @@ fn autostart_enabled() -> bool {
 fn set_autostart(enable: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("取 exe 路径失败: {e}"))?;
     let quoted = format!("\"{}\"", exe.to_string_lossy());
-    if enable {
+    // reg 以非零退出码表示失败；调用方依赖这里的结果回退托盘勾选态
+    let output = if enable {
         std::process::Command::new("reg")
             .args(["add", AUTOSTART_RUN_KEY, "/v", AUTOSTART_NAME, "/t", "REG_SZ", "/d", &quoted, "/f"])
             .output()
-            .map_err(|e| format!("写入注册表失败: {e}"))?;
+            .map_err(|e| format!("写入注册表失败: {e}"))?
     } else {
         std::process::Command::new("reg")
             .args(["delete", AUTOSTART_RUN_KEY, "/v", AUTOSTART_NAME, "/f"])
             .output()
-            .map_err(|e| format!("删除注册表项失败: {e}"))?;
+            .map_err(|e| format!("删除注册表项失败: {e}"))?
+    };
+    if output.status.success() {
+        Ok(())
+    } else {
+        let action = if enable { "写入注册表" } else { "删除注册表项" };
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(format!("{action}失败: {detail}"))
     }
-    Ok(())
 }
 
 fn sync_roots_snapshot(app: &AppHandle) -> Result<Stats, String> {
@@ -159,6 +168,11 @@ where
     }
 }
 
+/// 所有同步入口共用的完成日志：启动、托盘菜单、watcher 与手动重新扫描都不得缺席（基线 §7）
+fn log_sync_done(stats: &Stats) {
+    kdlog!(info, "engine", "同步完成 docs={} blocks={} updated={} removed={} {}ms", stats.docs, stats.chunks, stats.updated, stats.removed, stats.duration_ms);
+}
+
 /// watcher 回调只同步索引，不能替换自身所在的泵线程。
 fn sync_and_emit(app: &AppHandle) {
     let state: State<AppState> = app.state();
@@ -171,7 +185,7 @@ fn sync_and_emit(app: &AppHandle) {
     kdlog!(info, "engine", "重新扫描开始（{} 根）", roots);
     match sync_until_quiet(&state.watcher_resync, || sync_roots_snapshot(app)) {
         Ok(stats) => {
-            kdlog!(info, "engine", "同步完成 docs={} blocks={} updated={} removed={} {}ms", stats.docs, stats.chunks, stats.updated, stats.removed, stats.duration_ms);
+            log_sync_done(&stats);
             let _ = app.emit("index-updated", &stats);
         }
         Err(e) => {
@@ -214,7 +228,7 @@ fn sync_and_reconcile(app: &AppHandle) -> Result<Stats, String> {
 fn sync_and_reconcile_emit(app: &AppHandle) {
     match sync_and_reconcile(app) {
         Ok(stats) => {
-            kdlog!(info, "engine", "同步完成 docs={} blocks={} updated={} removed={} {}ms", stats.docs, stats.chunks, stats.updated, stats.removed, stats.duration_ms);
+            log_sync_done(&stats);
             let _ = app.emit("index-updated", &stats);
         }
         Err(e) => {
@@ -571,6 +585,59 @@ fn clamp_into_monitor(app: &AppHandle) {
 
 // ---------------- Tauri 命令 ----------------
 
+/// 整体替换运行时配置，并让托盘「钉住模式」勾选态跟随实际配置。
+fn store_runtime_cfg(app: &AppHandle, cfg: Config) {
+    let state: State<AppState> = app.state();
+    let pinned = cfg.pin_mode;
+    *state.cfg.lock().expect("cfg lock") = cfg;
+    sync_tray_pin(app, pinned);
+}
+
+/// muda 在点击勾选项时自行翻转，但设置页保存、导入、一键修复等路径改变钉住后不会通知托盘，必须回写。
+fn sync_tray_pin(app: &AppHandle, pinned: bool) {
+    let item = app.state::<AppState>().tray_pin.lock().expect("tray pin lock").as_ref().cloned();
+    if let Some(item) = item {
+        if let Err(e) = item.set_checked(pinned) {
+            kdlog!(warn, "tray", "更新「钉住模式」勾选态失败: {e}");
+        }
+    }
+}
+
+/// 本次保存是否会真正尝试换绑：主快捷键变化，或已启用的划词搜索开关/快捷键变化。
+/// 当前值归一化后再比较；只有“有变化”时才允许注册失败拒绝保存。
+fn shortcuts_changed(current: &Config, next: &Config) -> bool {
+    let mut current = current.clone();
+    normalize_shortcut_config(&mut current);
+    let main_changed = current.shortcut != next.shortcut;
+    let selection_relevant = next.selection_search_enabled
+        && (current.selection_search_enabled != next.selection_search_enabled
+            || current.selection_shortcut != next.selection_shortcut);
+    main_changed || selection_relevant
+}
+
+/// 换绑快捷键。快捷键配置确有变化时，失败即返回错误并保持旧配置与旧键；
+/// 未变化时容忍失败并提示——启动回退已接受「无可用键」（如 Alt+Space 被其它程序占用），
+/// 保存无关设置不得因此被拒。
+fn rebind_shortcuts(app: &AppHandle, next: &Config) -> Result<(), String> {
+    let shortcut_change = {
+        let state: State<AppState> = app.state();
+        let current = state.cfg.lock().expect("cfg lock");
+        shortcuts_changed(&current, next)
+    };
+    let Err(e) = apply_shortcuts(app, next) else {
+        return Ok(());
+    };
+    if shortcut_change {
+        return Err(format!("快捷键注册失败: {e}"));
+    }
+    kdlog!(warn, "shortcut", "快捷键配置未变化，本次注册失败但不阻塞保存: {e}");
+    let _ = app.emit(
+        "app-warning",
+        format!("快捷键「{}」当前不可用：{e}。本次更改已保存；请更换快捷键，或关闭占用程序后重启", next.shortcut),
+    );
+    Ok(())
+}
+
 fn save_locked_runtime_config(app: &AppHandle, cfg: &mut Config) {
     if app.state::<AppState>().config_loaded.load(Ordering::SeqCst) {
         config::save(app, cfg);
@@ -604,9 +671,9 @@ fn save_config(app: AppHandle, cfg: Config, state: State<'_, AppState>) -> Resul
     };
     // 安全校验必须先于快捷键注册、AppState 更新与任何落盘副作用。
     cfg.validate()?;
-    // 换绑快捷键；失败则保持旧配置与旧键并报错
-    apply_shortcuts(&app, &cfg).map_err(|e| format!("快捷键注册失败: {e}"))?;
-    *state.cfg.lock().expect("cfg lock") = cfg.clone();
+    // 换绑快捷键；未变化时注册失败不拒绝保存（热键被其它程序占用的场景）
+    rebind_shortcuts(&app, &cfg)?;
+    store_runtime_cfg(&app, cfg.clone());
     config::save(&app, &cfg);
     state.config_loaded.store(true, Ordering::SeqCst);
     // 自动备份轮换
@@ -715,7 +782,7 @@ fn apply_scope_template(name: String, app: AppHandle, state: State<'_, AppState>
     if let Some(ex) = tpl["exclude_globs"].as_array() { cfg.scope.exclude_globs = ex.iter().filter_map(|v| v.as_str().map(String::from)).collect(); }
     if let Some(exts) = tpl["include_exts"].as_array() { cfg.scope.include_exts = exts.iter().filter_map(|v| v.as_str().map(String::from)).collect(); }
     config::save(&app, &cfg);
-    *state.cfg.lock().expect("cfg lock") = cfg.clone();
+    store_runtime_cfg(&app, cfg.clone());
     let _ = sync_and_reconcile(&app);
     Ok(cfg)
 }
@@ -757,8 +824,8 @@ fn load_config_profile(app: AppHandle, name: String, state: State<'_, AppState>)
     let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut cfg = Config::from_json(&json)?;
     normalize_shortcut_config(&mut cfg);
-    apply_shortcuts(&app, &cfg).map_err(|e| format!("快捷键注册失败: {e}"))?;
-    *state.cfg.lock().expect("cfg lock") = cfg.clone();
+    rebind_shortcuts(&app, &cfg)?;
+    store_runtime_cfg(&app, cfg.clone());
     config::save(&app, &cfg);
     state.config_loaded.store(true, Ordering::SeqCst);
     let _ = sync_and_reconcile(&app);
@@ -791,7 +858,7 @@ fn import_scope_rules(app: AppHandle, json: String, state: State<'_, AppState>) 
     if let Some(kb) = data["max_file_kb"].as_u64() { cfg.scope.max_file_kb = kb; }
     if let Some(days) = data["max_age_days"].as_u64() { cfg.scope.max_age_days = days; }
     config::save(&app, &cfg);
-    *state.cfg.lock().expect("cfg lock") = cfg.clone();
+    store_runtime_cfg(&app, cfg.clone());
     let _ = sync_and_reconcile(&app);
     Ok(cfg)
 }
@@ -1483,7 +1550,7 @@ fn health_fix_all(app: AppHandle, state: State<'_, AppState>) -> Result<(Vec<Str
 
     // 有变更才落盘 + 重新同步
     if !fixed.is_empty() {
-        *state.cfg.lock().expect("cfg lock") = cfg.clone();
+        store_runtime_cfg(&app, cfg.clone());
         config::save(&app, &cfg);
         let _ = sync_and_reconcile(&app);
     }
@@ -1492,7 +1559,19 @@ fn health_fix_all(app: AppHandle, state: State<'_, AppState>) -> Result<(Vec<Str
 
 #[tauri::command]
 fn rescan(app: AppHandle) -> Result<Stats, String> {
-    sync_and_reconcile(&app)
+    // 设置页/工具栏的手动重新扫描：与启动、托盘、watcher 一样必须留下日志（基线 §7）
+    let roots = app.state::<AppState>().cfg.lock().expect("cfg lock").root_specs().len();
+    kdlog!(info, "engine", "手动重新扫描（{roots} 根）");
+    match sync_and_reconcile(&app) {
+        Ok(stats) => {
+            log_sync_done(&stats);
+            Ok(stats)
+        }
+        Err(e) => {
+            kdlog!(warn, "engine", "手动重新扫描失败: {e}");
+            Err(e)
+        }
+    }
 }
 
 /// 追加一个知识库目录（去重），保存配置、全量同步、重建监听
@@ -1634,7 +1713,7 @@ fn load_scope_preset(app: AppHandle, name: String, state: State<'_, AppState>) -
     *cfg.scope_usage.entry(name).or_insert(0) += 1;
     // 写回全局状态：后续 rescan/搜索/保存都以此为准（此前只改克隆，
     // 后端仍用旧范围，预设"应用"实际不生效——v0.6.1 起的存量缺陷）
-    *state.cfg.lock().expect("cfg lock") = cfg.clone();
+    store_runtime_cfg(&app, cfg.clone());
     config::save(&app, &cfg);
     state.config_loaded.store(true, Ordering::SeqCst);
     let _ = sync_and_reconcile(&app);
@@ -1739,8 +1818,8 @@ fn read_config_file(path: &str) -> Result<Config, String> {
 fn apply_import_path(app: &AppHandle, state: &State<'_, AppState>, path: &str) -> Result<Config, String> {
     let mut cfg = read_config_file(path)?;
     normalize_shortcut_config(&mut cfg);
-    apply_shortcuts(app, &cfg).map_err(|e| format!("快捷键注册失败: {e}"))?;
-    *state.cfg.lock().expect("cfg lock") = cfg.clone();
+    rebind_shortcuts(app, &cfg)?;
+    store_runtime_cfg(&app, cfg.clone());
     config::save(app, &cfg);
     state.config_loaded.store(true, Ordering::SeqCst);
     let _ = sync_and_reconcile(app);
@@ -2265,7 +2344,7 @@ fn git_clone_blocking(
                 root_max_file_kb: 0,
             });
         }
-        *state.cfg.lock().expect("cfg lock") = cfg.clone();
+        store_runtime_cfg(&app, cfg.clone());
         config::save(app, &cfg);
     };
     drop(_guard);
@@ -2650,7 +2729,7 @@ fn webdav_add_blocking(
                 root_max_file_kb: 0,
             });
         }
-        *state.cfg.lock().expect("cfg lock") = cfg.clone();
+        store_runtime_cfg(&app, cfg.clone());
         config::save(app, &cfg);
     };
     drop(_guard);
@@ -2819,6 +2898,7 @@ pub fn run() {
                 selection_control: Mutex::new(SelectionControl::default()),
                 pending_selection: Mutex::new(VecDeque::new()),
                 startup_warning: Mutex::new(config_error.map(|error| format!("配置加载失败，已保留现有索引：{error}"))),
+                tray_pin: Mutex::new(None),
             });
 
             // 先同步到配置层启用根；零根在 HTTP 接口暴露前完成清索引与停监听。
@@ -2845,13 +2925,17 @@ pub fn run() {
                 }
             }
 
-            // 系统托盘（右键菜单：窗口/钉住/重扫/自启/配置目录/接口状态/退出）
+            // 系统托盘（右键菜单：窗口/钉住/重扫/自启/配置目录/日志目录/接口状态/退出）
             let show_hide = MenuItem::with_id(&handle, "show-hide", "显示/隐藏窗口", true, None::<&str>)?;
             let pin = CheckMenuItem::with_id(&handle, "pin", "钉住模式（常驻显示）", true, cfg.pin_mode, None::<&str>)?;
+            // 勾选态跟随配置：设置页保存等路径改变钉住时回写（见 store_runtime_cfg）
+            *handle.state::<AppState>().tray_pin.lock().expect("tray pin lock") = Some(pin.clone());
             let rescan = MenuItem::with_id(&handle, "rescan", "重新扫描索引", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(&handle)?;
             let autostart = CheckMenuItem::with_id(&handle, "autostart", "开机自启", true, autostart_enabled(), None::<&str>)?;
+            let autostart_item = autostart.clone();
             let open_cfg = MenuItem::with_id(&handle, "open-cfg", "打开配置目录", true, None::<&str>)?;
+            let open_logs = MenuItem::with_id(&handle, "open-logs", "打开日志目录", true, None::<&str>)?;
             let api_state_text = if cfg.api.enabled {
                 format!("HTTP 接口 :{}（重启后生效修改）", cfg.api.port)
             } else {
@@ -2860,13 +2944,13 @@ pub fn run() {
             let api_info = MenuItem::with_id(&handle, "api-info", &api_state_text, false, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(&handle)?;
             let quit = MenuItem::with_id(&handle, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(&handle, &[&show_hide, &pin, &rescan, &sep1, &autostart, &open_cfg, &api_info, &sep2, &quit])?;
+            let menu = Menu::with_items(&handle, &[&show_hide, &pin, &rescan, &sep1, &autostart, &open_cfg, &open_logs, &api_info, &sep2, &quit])?;
             TrayIconBuilder::with_id("kd-tray")
                 .icon(handle.default_window_icon().expect("app icon").clone())
                 .tooltip("知识悬浮搜索")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, ev| match ev.id.as_ref() {
+                .on_menu_event(move |app, ev| match ev.id.as_ref() {
                     "show-hide" => toggle_visible(app),
                     "pin" => {
                         let state: State<AppState> = app.state();
@@ -2876,20 +2960,32 @@ pub fn run() {
                             save_locked_runtime_config(app, &mut cfg);
                             cfg.pin_mode
                         };
+                        // muda 点击时已自行翻转，这里显式回写保证勾选与配置一致
+                        sync_tray_pin(app, new_pin);
                         let _ = app.emit("pin-mode-changed", new_pin);
                     }
                     "rescan" => {
                         sync_and_reconcile_emit(app);
                     }
                     "autostart" => {
+                        // muda 点击时已自动翻转勾选；写注册表失败必须翻回去并提示
                         let enable = !autostart_enabled();
-                        let ok = set_autostart(enable).is_ok();
-                        if ok {
+                        if let Err(e) = set_autostart(enable) {
+                            kdlog!(warn, "app", "设置开机自启失败: {e}");
+                            let _ = autostart_item.set_checked(!enable);
+                            let _ = app.emit("app-warning", format!("设置开机自启失败：{e}"));
+                        } else {
                             let _ = app.emit("autostart-changed", enable);
                         }
                     }
                     "open-cfg" => {
                         if let Ok(dir) = app.path().app_config_dir() {
+                            let _ = std::process::Command::new("explorer").arg(dir.to_string_lossy().to_string()).spawn();
+                        }
+                    }
+                    "open-logs" => {
+                        if let Some(dir) = logging::dir() {
+                            let _ = std::fs::create_dir_all(&dir);
                             let _ = std::process::Command::new("explorer").arg(dir.to_string_lossy().to_string()).spawn();
                         }
                     }
@@ -3178,5 +3274,52 @@ mod zero_root_watcher_tests {
         );
         assert!(rebuilt.stop());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// 快捷键被其它程序占用时：只有快捷键配置真正变化，注册失败才允许拒绝保存。
+#[cfg(test)]
+mod hotkey_conflict_tests {
+    use super::*;
+
+    fn cfg_with(shortcut: &str, selection: &str, selection_enabled: bool) -> Config {
+        Config {
+            shortcut: shortcut.to_string(),
+            selection_shortcut: selection.to_string(),
+            selection_search_enabled: selection_enabled,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn hotkey_conflict_unchanged_binding_is_not_a_change() {
+        // 旧值未归一化（空串）等价于默认键：热键被占用时保存无关设置不得被拒
+        let current = cfg_with("", "", false);
+        let mut next = cfg_with(config::DEFAULT_SHORTCUT, config::DEFAULT_SELECTION_SHORTCUT, false);
+        normalize_shortcut_config(&mut next);
+        assert!(!shortcuts_changed(&current, &next));
+    }
+
+    #[test]
+    fn hotkey_conflict_rebinding_main_shortcut_is_a_change() {
+        let current = cfg_with(config::DEFAULT_SHORTCUT, config::DEFAULT_SELECTION_SHORTCUT, false);
+        assert!(shortcuts_changed(&current, &cfg_with("Alt+Q", config::DEFAULT_SELECTION_SHORTCUT, false)));
+    }
+
+    #[test]
+    fn hotkey_conflict_selection_shortcut_only_matters_when_enabled() {
+        let current = cfg_with(config::DEFAULT_SHORTCUT, config::DEFAULT_SELECTION_SHORTCUT, false);
+        // 划词未启用：改划词快捷键不会触发注册，不算变化
+        assert!(!shortcuts_changed(&current, &cfg_with(config::DEFAULT_SHORTCUT, "Alt+Shift+J", false)));
+        // 启用划词需要注册新键：算变化
+        assert!(shortcuts_changed(
+            &current,
+            &cfg_with(config::DEFAULT_SHORTCUT, config::DEFAULT_SELECTION_SHORTCUT, true)
+        ));
+        let enabled = cfg_with(config::DEFAULT_SHORTCUT, config::DEFAULT_SELECTION_SHORTCUT, true);
+        // 已启用时改划词快捷键：算变化
+        assert!(shortcuts_changed(&enabled, &cfg_with(config::DEFAULT_SHORTCUT, "Alt+Shift+J", true)));
+        // 关闭划词后不再注册划词键：不算变化
+        assert!(!shortcuts_changed(&enabled, &cfg_with(config::DEFAULT_SHORTCUT, "Alt+Shift+J", false)));
     }
 }

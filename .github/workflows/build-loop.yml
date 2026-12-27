@@ -55,6 +55,9 @@ jobs:
       - name: Run zero root lifecycle tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib zero_root -- --nocapture
 
+      - name: Run hotkey conflict tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib hotkey_conflict -- --nocapture
+
       - name: Build dev-release
         run: npm run build:loop
 

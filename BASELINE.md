@@ -109,6 +109,7 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | 前端划词回归 | `node tools/selection-ui-test.js`（完整 app.js + DOM/Tauri VM mock），另跑 `once`/`always` 监听失败模式 | 字面量参数、不写历史、竞态失效、启动监听顺序、关键监听失败时不发 ready、设置字段全部通过 |
 | 路径安全回归 | `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib path_security -- --nocapture`（Windows CI 必跑） | 远端相对路径、集合边界、来源名、大小写冲突、根/子级 junction 逃逸、Unicode XML/URL 解码与删除哨兵断言全部通过；本地 GNU 测试 exe 启动失败时不得记为通过 |
 | 零根生命周期回归 | `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib zero_root -- --nocapture`（两个 Windows 工作流正式构建前必跑） | 先有文档再清零、`num_docs=0`、manifest 为空、搜索无结果、重开仍为零、非空 roots 不进入显式清零、watcher 停止后无事件且重建后可监听 |
+| 热键冲突回归 | `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib hotkey_conflict -- --nocapture`（两个 Windows 工作流正式构建前必跑） | 快捷键配置未变化（含旧值未归一化）不算换绑；主快捷键变化算换绑；划词快捷键仅在划词启用时参与判定 |
 | 前端冒烟 | 复制 `ui/` 到临时目录 + 注入 `window.__TAURI__` stub（mock invoke：get_config/search/search_apps/list_history/rescan 全覆盖）+ 本地 http-server | 关键 DOM 交互/渲染断言通过 |
 | HTTP API | `node tools/quiz-test.js`、`node tools/syntax-test.js` | 全部用例通过（检索/过滤/语法/AI 降级）；任一断言失败必须返回非零退出码 |
 | 后端诊断 | `cargo run --bin sync_diag`、`import_diag` | 逐根扫描正常；配置可解析 |
@@ -125,11 +126,14 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 - 日志：`logs/kd-YYYY-MM-DD.log`（按天滚动，单日 >10MB 换 `.old`，目录保留最近 7 份）
   - 入口：设置→通用→打开日志目录；`GET /api/logs?lines=N`
   - 关键路径必须 `kdlog!`（启动、引擎同步、git/webdav 失败、API 异常、配置异常）
+  - 所有同步入口（启动、托盘菜单、watcher、`rescan` 命令）统一经 `log_sync_done` 记录完成；`rescan` 另记 `手动重新扫描（N 根）`，与 watcher 的 `重新扫描开始` 可区分。实机审计据此判定同步是否发生，不得依赖某条只有部分入口才输出的日志
 
 ## 8. 架构约束（防止回归）
 
 - **单根失败不得中断全局**：`sync_roots`/`start_watchers` 对坏根跳过并记日志
 - **零启用根等于空索引**：只有配置层有效 roots 为空才进入显式 `delete_all_documents` + commit/reload + 空 manifest 持久化路径；启动、保存/导入、增删根、Git/WebDAV 移除与 rescan 统一同步并重建监听。同步与监听替换串行化，零根先释放 watcher 并等待泵线程退出再清索引，重加根后重建；配置读取/校验失败时默认空 roots 不是权威状态，禁止据此清零；显式 `roots` 字段优先于旧 `knowledge_dir(s)`，旧字段只读迁移且不再写回；被动配置保存必须持 `cfg` 锁基于最新状态落盘，不得回写旧快照；非空 roots 的扫描失败不得改判为零根。索引清理绝不删除用户知识文件
+- **快捷键注册失败不得拒绝无关保存**：保存设置、加载配置档、导入配置统一走 `rebind_shortcuts`——快捷键配置确有变化（`shortcuts_changed`）时才以失败拒绝并保持旧配置；未变化时容忍失败、记 `warn` 并以 `app-warning` 提示用户换绑。启动回退已接受「无可用键」状态，后续保存不得因重注册再次失败
+- **运行时配置整体替换只走 `store_runtime_cfg`**：任何路径改变 `pin_mode` 都必须同步托盘「钉住模式」勾选态；托盘勾选项由 muda 在点击时自动翻转，处理函数只回写与配置一致的值，不得再翻转一次；开机自启写注册表以 `reg` 退出码判定成败，失败必须回退勾选并提示
 - **新结果集必须失效前端缓存**：`ctxCache/ctxOpen/aiKeep/foldExpanded` 随 doSearch 重置
 - **窗口形态变化只走 `update_view()`**（set_expanded + hidden + render），不得裸调 render
 - **拖拽区**：`data-tauri-drag-region` 只放在专用拖拽元素（`.s-icon`），不得放父容器
@@ -171,14 +175,15 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | `/api/health` 已通但 schema 重建期间查询全为 0 | 健康探针只证明 HTTP 就绪，不证明首个索引 commit 已可见 | 重建场景先轮询 `/api/stats` 的 `stats.total_docs > 0` 再跑回归；截图前用第二次实例触发单实例 `reveal` |
 | `df` 显示 F 盘有空间，但 `mkdir` / Cargo 写 `F:/cargo-target` 报 `os error 2` | 当前 F 盘是 `scdfs` 只读挂载，不是可写构建盘 | 先用实际建目录验证可写性；不可写时复用现有 C 盘 target 做增量 `precheck`，需要重链接单测时先清理 C 盘空间 |
 | `CARGO_TARGET_DIR` 指向网络映射盘 `Z:` 后 `cargo check` 报 `os error 87`（参数错误），尽管余量充足 | 网络映射盘不满足 cargo 构建目录的文件系统要求 | 不要把构建缓存放到网络映射盘；换任何 C 盘外位置前，先在该卷上实际跑一次构建验证 |
-| 实机审计等待界面「重新扫描」的 `同步完成` 日志直到超时 | `rescan` IPC 命令不写任何日志：`同步完成` 只由启动、托盘菜单和 watcher 路径输出，零根路径只有引擎的 `启用知识根为空` | 零根 rescan 以 `启用知识根为空` 计数增加为完成信号，并断言 `重新扫描开始` 计数不变；非零根显式 rescan 在补日志前只能做状态断言，证据等级如实标注 |
-| 设置页任何「保存设置」都报「快捷键注册失败」，包括移除最后一个知识根、切换钉住 | 默认快捷键被其它进程占用：启动回退已接受无键状态，`save_config` 却在每次保存时无条件重注册并以失败拒绝保存 | 占用期间先在设置里把快捷键换成空闲组合再保存；根治见 v0.8.45 |
+| 实机审计等待界面「重新扫描」的 `同步完成` 日志直到超时 | v0.8.44 及更早的 `rescan` IPC 命令不写任何日志：`同步完成` 只由启动、托盘菜单和 watcher 路径输出，零根路径只有引擎的 `启用知识根为空` | v0.8.45 起 `rescan` 记录 `手动重新扫描（N 根）` 与 `同步完成`，可据此判定；审计旧版本时零根 rescan 只能用 `启用知识根为空` 计数增加且 `重新扫描开始` 计数不变来判定 |
+| 设置页任何「保存设置」都报「快捷键注册失败」，包括移除最后一个知识根、切换钉住 | 默认快捷键被其它进程占用：启动回退已接受无键状态，`save_config` 却在每次保存时无条件重注册并以失败拒绝保存 | v0.8.45 起快捷键配置未变化时容忍注册失败并提示，保存不再被拒；要恢复热键仍在设置里换绑，或关闭占用程序后重启 |
 | 新启动的托盘/启动器类应用抢占 `Alt+Space`，本应用启动提示「快捷键注册失败」并关闭划词 | 同一全局热键一台机器只能有一个持有者 | `RegisterHotKey` 探针（注册成功立即注销）确认占用；在设置中换绑，不假设默认键可用 |
 | 纯 UI 实机审计（空配置起步、只靠点击）在非空闲桌面随机失败：窗口几秒后消失、按钮点击无副作用、文件夹对话框确认后按取消返回 | 窗口失焦即自动隐藏；前台被其它窗口抢占，且有挂钩输入/UIA 事件的进程 | 先经设置 UI 打开钉住再操作；对话框按应用 PID 定位并以窗口销毁为判据（`BM_CLICK` 在对话框非激活时可能被忽略，补发 `WM_COMMAND(IDOK)`）；核心生命周期行为改用「磁盘配置 + HTTP API + 日志」的配置驱动审计 |
 | 跨进程读对话框 Edit 文本，`GetWindowText` 恒为空串 | 它对其它进程的无标题控件不发送 `WM_GETTEXT` | 用 `SendMessage(WM_GETTEXT)` 或 UIA 读取 |
 | 审计脚本函数 A 内 dot-source 的辅助函数，兄弟函数 B 调用报「找不到命令」 | dot-source 只把定义注入当前函数作用域 | 每个入口函数各自 dot-source，或统一在脚本顶层注入 |
 | 审计进度行「消失」 | 函数内的 `Write-Output` 被 `$null = fn` 吞掉 | 进度用 `Write-Host`，或不让入口函数产生管道输出 |
 | 脚本先用 `Add-Type` 定义的类型、后调用加载函数，报「找不到类型」 | 类型字面量在首次执行到时必须已存在 | 入口处先调用加载函数，再使用该类型 |
+| `git commit` 报 “Author identity unknown” | 全局 `.gitconfig` 被其它工具改写，丢了 `user.name` / `user.email` | 不改全局配置：`git -c user.name=Snow0xcc -c user.email=Snow0xcc@users.noreply.github.com commit …`，与仓库历史作者保持一致 |
 | WebDAV href 字符串前缀匹配预期 origin，但 `%2F@evil` 改变实际主机 | 先解码再切片检查会把编码分隔符当成路径边界 | URL 解码前要求 origin 后的原始余串为空或以 `/` 开头；主机名比较与 path 边界检查分开 |
 | Git `with_extension("rebranch-tmp")` 与来源名 `x.rebranch-tmp` 碰撞 | 临时目录位于用户来源命名空间，可能先删已有源或删自身 | 使用合法来源名不可能包含的唯一临时名；rename 失败时保留唯一新克隆并在错误中报告路径 |
 | WebDAV 旧元数据 `A.md`、新远端 `a.md` 被安排为下载和删除 | Windows 大小写不敏感，两个词法路径实际是同一文件 | 枚举和 diff 拒绝远端别名；旧元数据按大小写别名匹配，远端仍存在时跳过删除 |
@@ -203,3 +208,4 @@ bash .claude/skills/rust-ci-dev-loop/scripts/loop_driver.sh fetch_run knowledge-
 | 2026-11-27 | v0.8.43 | 新增统一路径安全模块；修复 WebDAV 集合边界、反斜杠/盘符逃逸与删除路径；配置加载/保存/Profile/导入统一校验同步源名；补充 `path_security` 定向测试与 Windows CI 门禁 |
 | 2026-11-27 | v0.8.44 | 定义有效知识根为空即空索引；统一启动/配置/增删根/远程源移除/rescan 的索引与 watcher 收敛；新增 `zero_root` 索引持久化、非空根边界与监听停止/重建测试，并加入两个 Windows 工作流构建前门禁 |
 | 2026-12-27 | v0.8.44 补充 | 更正本地构建缓存指引（网络盘 `os error 87`、F 盘只读，C 盘外无可靠构建位置）；记录 `rescan` 无日志判据、热键冲突拒绝保存、非空闲桌面的纯 UI 审计等坑；补充 Iteration #5 实机审计复核（12 项 PASS，尾部 8 项实机未验证） |
+| 2026-12-27 | v0.8.45 | 快捷键被占用时保存设置/加载配置档/导入配置不再被拒（`rebind_shortcuts` + `shortcuts_changed`，新增 `hotkey_conflict` CI 门禁）；托盘「钉住模式」勾选态双向同步（`store_runtime_cfg` 收口全部整体替换）、开机自启按 `reg` 退出码判定并回退勾选、新增「打开日志目录」；`rescan` 命令补开始/完成日志 |

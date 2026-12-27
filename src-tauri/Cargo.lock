@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "knowledge-dock"
-version = "0.8.44"
+version = "0.8.45"
 dependencies = [
  "jieba-rs",
  "notify",

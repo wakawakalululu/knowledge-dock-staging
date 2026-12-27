@@ -113,3 +113,11 @@
 - **清理**: portable 进程数 0，18230 LISTEN 数 0，无残留 `real-state-backup`，审计临时根已删除。
 - **本地门禁（本轮文档-only）**: `VERSION_OK 0.8.44 (6 locations)`、`node --check ui/app.js`、三种划词前端回归通过；C 盘仅余约 360MB，`cargo check` 未执行，按基线 §3 文档-only 例外以 CI 为准。
 - **下一步行动**: 文档提交推 staging；随后 v0.8.45 实施上述四项修复与托盘“打开日志目录”菜单项，CI 编译后下载产物，执行配置驱动零根审计与托盘真实右键审计。
+
+### Iteration #6 - 2026-12-27T14:00:40Z
+
+- **改动要点（v0.8.45，基线 `9cfa450`）**: ① 快捷键被其它程序占用时保存不再被拒——`save_config`、`load_config_profile`、`apply_import_path` 统一走 `rebind_shortcuts`：`shortcuts_changed`（当前值归一化后比较；主快捷键变化，或已启用的划词开关/快捷键变化）判定为“确有换绑”时才以失败拒绝，否则容忍注册失败、记 `warn` 并 `app-warning` 提示换绑；② 托盘「钉住模式」勾选态双向同步——新增 `AppState.tray_pin`，9 处整体替换运行时配置的写入全部收口到 `store_runtime_cfg`，替换后回写勾选态；托盘点击仍由 muda 自动翻转，处理函数只回写与配置一致的值；③ 开机自启：`set_autostart` 以 `reg` 退出码判定成败，失败时回退勾选、记 `warn` 并提示；④ 托盘新增「打开日志目录」（复用 `logging::dir()`）；⑤ `rescan` 命令记录 `手动重新扫描（N 根）` 与 `同步完成`（新增共享 `log_sync_done`），失败记 `warn`。
+- **新增测试**: `hotkey_conflict_tests`（3 个纯函数用例：未归一化旧值等同默认键不算换绑 / 改主快捷键算换绑 / 划词快捷键仅在启用时参与判定），加入 `build.yml` 与 `build-loop.yml` 构建前门禁。
+- **本地门禁**: `VERSION_OK 0.8.45 (6 locations)`、`node --check ui/app.js`、三种划词前端回归通过；`rustfmt --check` 解析 `lib.rs` 无语法错误，括号平衡脚本通过。**本地 `cargo check` / `cargo test` 未执行**：C 盘仅余约 360MB，且无 C 盘外可靠构建位置，本轮以 CI 为唯一编译与单测门禁。
+- **文档**: README 同步托盘菜单、快捷键冲突行为与日志入口；BASELINE §6 增热键冲突回归、§7 增同步日志约定、§8 增两条架构约束、§9 更新并追加、§11 登记。
+- **下一步行动**: 推 staging，等 exact-SHA CI（含新增 `hotkey_conflict` 步骤）绿灯；下载产物后执行不依赖 GUI 焦点的配置驱动零根生命周期审计，再做托盘真实右键审计。
